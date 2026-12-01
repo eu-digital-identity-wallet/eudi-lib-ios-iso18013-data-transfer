@@ -25,13 +25,20 @@ import MdocDataModel18013
 import MdocSecurity18013
 
 /// BLE Gatt server implementation of mdoc transfer manager
+/// Mutable transport state is confined to the main queue, matching CoreBluetooth callbacks.
+/// Public synchronous access dispatches to main when needed. Callers must not block main
+/// while waiting for a background transport call. Delegate-owned state must follow the same rule.
 public class MdocGattServer: @unchecked Sendable, MdocBleTransport {
-	var peripheralManager: CBPeripheralManager!
-	var bleDelegate: Delegate!
+	private var peripheralManager: CBPeripheralManager!
+	private var bleDelegate: Delegate!
 	var remoteCentral: CBCentral?
-	var stateCharacteristic: CBMutableCharacteristic!
-	var server2ClientCharacteristic: CBMutableCharacteristic!
-	public weak var delegate: (any MdocOfflineDelegate)?
+	private var stateCharacteristic: CBMutableCharacteristic!
+	private var server2ClientCharacteristic: CBMutableCharacteristic!
+	private weak var storedDelegate: (any MdocOfflineDelegate)?
+	public var delegate: (any MdocOfflineDelegate)? {
+		get { BleMainQueue.sync { storedDelegate } }
+		set { BleMainQueue.sync { storedDelegate = newValue } }
+	}
 
 	private var sessionDelegate: any MdocOfflineDelegate {
 		guard let delegate else {
@@ -39,42 +46,61 @@ public class MdocGattServer: @unchecked Sendable, MdocBleTransport {
 		}
 		return delegate
 	}
-	public var advertising: Bool = false
-	public var error: Error? = nil {
+	private var storedAdvertising = false
+	public var advertising: Bool {
+		get { BleMainQueue.sync { storedAdvertising } }
+		set { BleMainQueue.sync { storedAdvertising = newValue } }
+	}
+	public var error: Error? {
+		get { BleMainQueue.sync { storedError } }
+		set { BleMainQueue.sync { storedError = newValue } }
+	}
+	private var storedError: Error? = nil {
 		didSet {
 			handleErrorSet(error)
 		}
 	}
-	public var status: TransferStatus = .initializing {
+	public var status: TransferStatus {
+		get { BleMainQueue.sync { storedStatus } }
+		set { BleMainQueue.sync { storedStatus = newValue } }
+	}
+	private var storedStatus: TransferStatus = .initializing {
 		didSet {
 			delegate?.didChangeStatus(status)
 		}
 	}
-	var readBuffer = Data()
+	var session = GattSession()
 	var sendBuffer = [Data]()
-	var subscribeCount: Int = 0
-	var initSuccess:Bool = false
+	private var initSuccess:Bool = false
 
-	required public init() {
-		status = .initialized
-		initPeripheralManager()
+	required public convenience init() {
+		self.init(initializeBluetooth: true)
+	}
+
+	init(initializeBluetooth: Bool) {
+		BleMainQueue.sync {
+			status = .initialized
+			if initializeBluetooth { initPeripheralManager() }
+		}
 	}
 
 	@objc(CBPeripheralManagerDelegate)
 	class Delegate: NSObject, CBPeripheralManagerDelegate {
-		unowned var server: MdocGattServer
+		weak var server: MdocGattServer?
 
 		init(server: MdocGattServer) {
 			self.server = server
 		}
 
 		func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+			guard let server else { return }
 			if !server.sendBuffer.isEmpty {
-				self.server.sendDataWithUpdates()
+				server.sendDataWithUpdates()
 			}
 		}
 
 		func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+			guard let server else { return }
 			let stateDescription: String
 			switch peripheral.state {
 			case .poweredOn:
@@ -93,84 +119,87 @@ public class MdocGattServer: @unchecked Sendable, MdocBleTransport {
 			}
 		}
 
-		func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
-			if requests[0].characteristic.uuid == MdocServiceCharacteristic.state.uuid,
-				let stateByte = requests[0].value?.first {
-				if stateByte == BleTransferMode.START_REQUEST.first! {
-					logger.info("Start request received to state characteristic") // --> start
-					server.status = .started
-					server.readBuffer.removeAll()
-				} else if stateByte == BleTransferMode.END_REQUEST.first! {
-					logger.info("End received to state characteristic (status: \(server.status))") // --> end
-					Task { [weak server] in await server?.deleteEphemeralSessionKey() }
-					server.status = .disconnected
-				}
-			} else if requests[0].characteristic.uuid == MdocServiceCharacteristic.client2Server.uuid {
-				for r in requests {
-					guard let data = r.value, let firstByte = data.first else {
-						continue
-					}
-					let isStartBlock = firstByte == BleTransferMode.START_DATA.first!
-					let isEndBlock = firstByte == BleTransferMode.END_DATA.first!
-					if !isStartBlock && !isEndBlock {
-						logger.warning("Not a valid request block: \(data)")
-						peripheral.respond(to: requests[0], withResult: .unlikelyError)
-						return
-					}
-					if data.count > 1 {
-						server.readBuffer.append(data.advanced(by: 1))
-					}
-					if isEndBlock {
-						server.delegate?.didReceiveRequest(server.readBuffer)
-						server.status = .requestReceived
-					}
-				}
-			} else {
-				peripheral.respond(to: requests[0], withResult: .requestNotSupported)
-				return
-			}
-			peripheral.respond(to: requests[0], withResult: .success)
-		}
+        func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+            guard let first = requests.first else { return }
+            guard let server else {
+                peripheral.respond(to: first, withResult: .unlikelyError)
+                return
+            }
+            for request in requests {
+                guard let characteristic = Self.sessionCharacteristic(request.characteristic),
+                      let value = request.value, request.offset == 0 else {
+                    peripheral.respond(to: first, withResult: .requestNotSupported)
+                    return
+                }
+                do {
+                    let result = try server.session.write(value, characteristic: characteristic,
+                        central: request.central.identifier, status: server.status)
+                    switch result {
+                    case .started: server.status = .started
+                    case .ended: server.endSession()
+                    case .fragment: break
+                    case let .request(data):
+                        let generation = server.session.generation
 
-		public func peripheralManager(
-			_ peripheral: CBPeripheralManager,
-			central: CBCentral,
-			didSubscribeTo characteristic: CBCharacteristic
-		) {
-			guard server.status == .qrEngagementReady else {
-				return
-			}
-			let mdocCbc = MdocServiceCharacteristic(uuid: characteristic.uuid)
-			logger.info("Remote central \(central.identifier) connected for \(mdocCbc?.rawValue ?? "") characteristic")
-			server.remoteCentral = central
-			let isStateCharacteristic = characteristic.uuid == MdocServiceCharacteristic.state.uuid
-			let isServerToClientCharacteristic = characteristic.uuid == MdocServiceCharacteristic.server2Client.uuid
-			if isStateCharacteristic || isServerToClientCharacteristic {
-				server.subscribeCount += 1
-			}
-			if server.subscribeCount > 1 {
-				server.delegate?.didConnected(isPeripheral: false, deviceName: central.identifier.uuidString)
-				server.status = .connected
-			}
-		}
+                        server.status = .requestReceived
+                        guard server.session.generation == generation else {
 
-		public func peripheralManager(
-			_ peripheral: CBPeripheralManager,
-			central: CBCentral,
-			didUnsubscribeFrom characteristic: CBCharacteristic
-		) {
-			let mdocCbc = MdocServiceCharacteristic(uuid: characteristic.uuid)
-			logger.info("Remote central \(central.identifier) disconnected for \(mdocCbc?.rawValue ?? "") characteristic")
-			server.status = .disconnected
-		}
+                            peripheral.respond(to: first, withResult: .writeNotPermitted)
+
+                            return
+
+                        }
+
+                        server.delegate?.didReceiveRequest(data)
+                    }
+                } catch {
+                    if error is BleMessageBuffer.Failure {
+                        server.deleteEphemeralSessionKey()
+                        server.error = error
+                    }
+                    peripheral.respond(to: first, withResult: .writeNotPermitted)
+                    return
+                }
+            }
+            peripheral.respond(to: first, withResult: .success)
+        }
+
+        private static func sessionCharacteristic(_ characteristic: CBCharacteristic) -> GattSession.Characteristic? {
+            switch MdocServiceCharacteristic(uuid: characteristic.uuid) {
+            case .state: return .state
+            case .server2Client: return .serverToClient
+            case .client2Server: return .clientToServer
+            case nil: return nil
+            }
+        }
+
+        public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
+                                      didSubscribeTo characteristic: CBCharacteristic) {
+            guard let server, let kind = Self.sessionCharacteristic(characteristic),
+                  server.session.subscribe(kind, central: central.identifier, status: server.status) else { return }
+            server.remoteCentral = central
+            server.stopBleAdvertising()
+            if server.session.ready {
+                server.status = .connected
+                server.delegate?.didConnected(isPeripheral: false, deviceName: central.identifier.uuidString)
+            }
+        }
+
+        public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
+                                      didUnsubscribeFrom characteristic: CBCharacteristic) {
+            guard let server, let kind = Self.sessionCharacteristic(characteristic),
+                  server.session.acceptsUnsubscribe(kind, central: central.identifier) else { return }
+            server.endSession()
+        }
+
 	}
 
 	/// Returns true if the peripheralManager state is poweredOn
-	public var isBlePoweredOn: Bool { peripheralManager.state == .poweredOn }
-	
+	public var isBlePoweredOn: Bool { BleMainQueue.sync { peripheralManager.state == .poweredOn } }
+
 	public var supportsL2cap: Bool { false }
-	
-	func buildServices(uuid: String) {
+
+	private func buildServices(uuid: String) {
 		let bleUserService = CBMutableService(type: CBUUID(string: uuid), primary: true)
 		let stateProperties: CBCharacteristicProperties = [.notify, .writeWithoutResponse]
 		let clientToServerProperties: CBCharacteristicProperties = [.writeWithoutResponse]
@@ -200,66 +229,89 @@ public class MdocGattServer: @unchecked Sendable, MdocBleTransport {
 	}
 
 	public func startBleAdvertising() {
-		guard !isInErrorState else {
-			logger.info("Current status is \(status)")
-			return
-		}
-		if peripheralManager.state == .poweredOn {
-			logger.info("Peripheral manager powered on")
-			error = nil
-			guard let serviceUuid = sessionDelegate.deviceEngagement?.ble_uuid else {
-				logger.error("BLE initialization error")
+		BleMainQueue.sync {
+			guard !isInErrorState, session.centralID == nil else {
+				logger.info("Current status is \(status)")
 				return
 			}
-			buildServices(uuid: serviceUuid)
-			let advertisedServiceUuids = [CBUUID(string: serviceUuid)]
-			let advertisementData: [String: Any] = [
-				CBAdvertisementDataServiceUUIDsKey: advertisedServiceUuids,
-				CBAdvertisementDataLocalNameKey: serviceUuid
-			]
-			// advertise the peripheral with the short UUID
-			peripheralManager.startAdvertising(advertisementData)
-			advertising = true
-			status = .qrEngagementReady
-		} else {
-		// once bt is powered on, advertise
-		if peripheralManager.state == .resetting {
-			DispatchQueue.main.asyncAfter(deadline: .now()+1) {
-				self.startBleAdvertising()
+			if peripheralManager.state == .poweredOn {
+				logger.info("Peripheral manager powered on")
+				error = nil
+				guard let serviceUuid = delegate?.deviceEngagement?.ble_uuid else {
+					logger.error("BLE initialization error")
+					error = MdocHelpers.makeError(code: .deviceEngagementMissing)
+					return
+				}
+				buildServices(uuid: serviceUuid)
+				let advertisedServiceUuids = [CBUUID(string: serviceUuid)]
+				let advertisementData: [String: Any] = [
+					CBAdvertisementDataServiceUUIDsKey: advertisedServiceUuids,
+					CBAdvertisementDataLocalNameKey: serviceUuid
+				]
+				// advertise the peripheral with the short UUID
+				peripheralManager.startAdvertising(advertisementData)
+				advertising = true
+				status = .qrEngagementReady
+			} else {
+				// once bt is powered on, advertise
+				if peripheralManager.state == .resetting {
+					DispatchQueue.main.asyncAfter(deadline: .now()+1) {
+						self.startBleAdvertising()
+					}
+				} else {
+					logger.info("Peripheral manager powered off")
+				}
 			}
-		} else {
-			logger.info("Peripheral manager powered off")
-		}
 		}
 	}
 
-	public var isAuthorized: Bool { peripheralManager.state != .unauthorized }
+	public var isAuthorized: Bool { BleMainQueue.sync { peripheralManager.state != .unauthorized } }
 
 	public func stopBleAdvertising() {
-		if let peripheralManager, peripheralManager.isAdvertising {
-			peripheralManager.stopAdvertising()
-		}
-		advertising = false
-	}
-
-	func deleteEphemeralSessionKey() async {
-		if let pk = sessionDelegate.deviceEngagement?.privateKey {
-			try? await pk.secureArea.deleteKeyBatch(id: pk.privateKeyId, startIndex: 0, batchSize: 1)
-			sessionDelegate.deviceEngagement?.privateKey = nil
-		}
-}
-
-public func stop() {
-		stopBleAdvertising()
-		sessionDelegate.qrCodePayload = nil
-		subscribeCount = 0
-		Task { [weak self] in await self?.deleteEphemeralSessionKey() }
-		if status == .error {
-			status = .initializing
+		BleMainQueue.sync {
+			if let peripheralManager, peripheralManager.isAdvertising {
+				peripheralManager.stopAdvertising()
+			}
+			advertising = false
 		}
 	}
 
-	func initPeripheralManager() {
+    private func deleteEphemeralSessionKey() {
+        guard let delegate, let key = delegate.deviceEngagement?.privateKey else { return }
+        // Detach this engagement's key before asynchronous deletion, so teardown
+        // cannot delete a key belonging to a subsequent presentation.
+        delegate.deviceEngagement?.privateKey = nil
+        Task {
+            try? await key.secureArea.deleteKeyBatch(id: key.privateKeyId, startIndex: 0, batchSize: 1)
+        }
+    }
+
+    private func clearSession() {
+        session.reset()
+        remoteCentral = nil
+        sendBuffer.removeAll()
+    }
+
+    private func endSession() {
+        stopBleAdvertising()
+        clearSession()
+        deleteEphemeralSessionKey()
+        status = .disconnected
+    }
+
+    public func stop() {
+		BleMainQueue.sync {
+			stopBleAdvertising()
+			delegate?.qrCodePayload = nil
+			clearSession()
+			deleteEphemeralSessionKey()
+			if status == .error {
+				status = .initializing
+			}
+		}
+	}
+
+	private func initPeripheralManager() {
 		guard peripheralManager == nil else {
 			return
 		}
@@ -267,32 +319,38 @@ public func stop() {
 		logger.info("Initializing BLE peripheral manager")
 		let managerOptions = [CBPeripheralManagerOptionShowPowerAlertKey: true]
 		peripheralManager = CBPeripheralManager(delegate: bleDelegate, queue: nil, options: managerOptions)
-		subscribeCount = 0
+		clearSession()
 	}
 
-	var isInErrorState: Bool { status == .error }
-	func handleErrorSet(_ newValue: Error?) {
+	private var isInErrorState: Bool { status == .error }
+	private func handleErrorSet(_ newValue: Error?) {
 		guard let newValue else {
 			return
 		}
+		stopBleAdvertising()
+		clearSession()
 		status = .error
 		delegate?.didFinishedWithError(newValue)
 		logger.log(level: .error, "Transfer error \(newValue) (\(newValue.localizedDescription)")
 	}
 
 	public func sendData(_ data: Data) {
-		guard let remoteCentral else {
-			error = MdocHelpers.makeError(code: .unexpected_error, str: "No remote central available for response")
-			return
-		}
+		BleMainQueue.sync {
+			guard let remoteCentral else {
+				error = MdocHelpers.makeError(code: .unexpected_error, str: "No remote central available for response")
+				return
+			}
 			let maxPayloadBlockSize = min(511, remoteCentral.maximumUpdateValueLength - 1)
 			sendBuffer = MdocHelpers.prepareDataBlocksToSend(data, blockSize: maxPayloadBlockSize)
+			let generation = session.generation
 			DispatchQueue.main.asyncAfter(deadline: .now()+0.2) {
+				guard self.session.generation == generation else { return }
 				self.sendDataWithUpdates()
 			}
+		}
 	}
 
-	func sendDataWithUpdates() {
+	private func sendDataWithUpdates() {
 		guard !sendBuffer.isEmpty else {
 			status = .responseSent
 			logger.info("Finished sending BLE data")

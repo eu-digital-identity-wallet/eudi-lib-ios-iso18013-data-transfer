@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.3.3
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
@@ -13,7 +13,9 @@ let package = Package(
             targets: ["MdocDataTransfer18013"]),
     ],
     dependencies: [
-		.package(url: "https://github.com/eu-digital-identity-wallet/eudi-lib-ios-iso18013-security", exact: "0.29.1"),
+		// workaround for secp256k1 dependency (https://github.com/beatt83/jose-swift/issues/71)
+		.package(url: "https://github.com/GigaBitcoin/secp256k1.swift.git", exact: "0.24.0"),
+		.package(url: "https://github.com/eu-digital-identity-wallet/eudi-lib-ios-iso18013-security", exact: "0.33.2"),
 		.package(url: "https://github.com/apple/swift-docc-plugin", from: "1.5.0"),
     ],
     targets: [
@@ -21,7 +23,8 @@ let package = Package(
         // Targets can depend on other targets in this package and products from dependencies.
         .target(
             name: "MdocDataTransfer18013", dependencies: [
-				.product(name: "MdocSecurity18013", package: "eudi-lib-ios-iso18013-security")]),
+				.product(name: "MdocSecurity18013", package: "eudi-lib-ios-iso18013-security"),
+			]),
         .testTarget(
             name: "MdocDataTransfer18013Tests",
             dependencies: ["MdocDataTransfer18013"]),
