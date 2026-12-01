@@ -40,11 +40,12 @@ struct ReaderIdentTests {
         }
     }
 
-    @Test @MainActor func rejectionClearsCandidateStateWithoutEndingEngagement() {
+    @Test @MainActor func rejectionClearsCandidateStateWithoutEndingEngagement() throws {
         let central = MdocGattCentral(initializeBluetooth: false)
         central.hasReaderIdentity = true
         central.didSendStartRequest = true
-        central.readBuffer = Data([1, 2])
+        #expect(try central.appendIncomingFragment(Data([1, 1, 2])) == nil)
+        #expect(central.readBuffer == Data([1, 2]))
         central.sendBuffer = [Data([3])]
         central.maximumCharacteristicSize = 100
         central.stateCharacteristic = CBMutableCharacteristic(type: CBUUID(string: "1234"), properties: [.notify], value: nil, permissions: [.readable])
