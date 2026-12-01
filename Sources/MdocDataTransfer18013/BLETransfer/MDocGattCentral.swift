@@ -270,6 +270,12 @@ public class MdocGattCentral: NSObject, MdocBleTransport, @unchecked Sendable {
 		guard data.first == BleTransferMode.END_REQUEST.first else { throw MdocHelpers.makeError(code: .bleInvalidStateByte) }
 	}
 
+	func appendIncomingFragment(_ data: Data) throws -> Data? {
+		guard let prefix = data.first else { throw MdocHelpers.makeError(code: .bleNoData) }
+		guard prefix == 0 || prefix == 1 else { throw MdocHelpers.makeError(code: .bleNotSupported) }
+		return try receiveBuffer.append(data.dropFirst(), isFinal: prefix == 0)
+	}
+
 	private func processData(
 		peripheral: CBPeripheral,
 		characteristic: CBCharacteristic
@@ -303,9 +309,7 @@ public class MdocGattCentral: NSObject, MdocBleTransport, @unchecked Sendable {
 					error = stateError
 				}
 			case MdocServiceCharacteristic.server2Client.uuid:
-				guard let prefix = data.first else { throw MdocHelpers.makeError(code: .bleNoData) }
-				guard prefix == 0 || prefix == 1 else { throw MdocHelpers.makeError(code: .bleNotSupported) }
-				if let message = try receiveBuffer.append(data.dropFirst(), isFinal: prefix == 0) {
+				if let message = try appendIncomingFragment(data) {
 					status = .requestReceived
 					// The synchronous status callback may stop or invalidate this connection.
 					guard self.peripheral === peripheral else { return }
