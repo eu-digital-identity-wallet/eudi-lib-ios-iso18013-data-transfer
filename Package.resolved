@@ -1,5 +1,5 @@
 {
-  "originHash" : "a36f3be3a7da373e6d966c4570c8427f8b5dc8cae0f1f28aad7f4a924cdecccf",
+  "originHash" : "2f0906052975215e8d90343f8cf53e9c9d1db42e40b8f60e666709888e2da8a3",
   "pins" : [
     {
       "identity" : "cryptoswift",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/eu-digital-identity-wallet/eudi-lib-ios-iso18013-security",
       "state" : {
-        "revision" : "d91e0b7d692c7732a03db40f4b3c451c9fc4212f",
-        "version" : "1.0.0"
+        "revision" : "76c195a944736cb6f0c2a782680ced291b7e6f71",
+        "version" : "1.1.0"
       }
     },
     {
