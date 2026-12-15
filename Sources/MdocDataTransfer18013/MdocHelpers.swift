@@ -450,8 +450,8 @@ public class MdocHelpers {
 			errorReqItemsDocDict[documentToRespond.issuerAuth.mso.docType] =
 				nsErrorsToAdd.mapValues { $0.keys.map(RequestItem.init) }
 		} // end doc for
-		// Start the device authentication of all documents together. A secure area that
-		// asks the user for each signature can then ask one time for all the documents.
+		// Make all device authentications at the same time. A secure area that asks the user
+		// to approve each signature can then ask one time for all of them.
 		let deviceAuths = try await withThrowingTaskGroup(of: (Int, DeviceAuth?).self) { group in
 			for (index, pending) in pendingDocuments.enumerated() {
 				group.addTask {
@@ -787,7 +787,7 @@ extension Optional where Wrapped: Collection {
     }
 }
 
-/// A document of a device response that waits for its device authentication.
+/// A document of the response that waits for its device authentication.
 private struct PendingDocument: Sendable {
 	let mdocAuth: MdocAuthentication
 	let docType: String
