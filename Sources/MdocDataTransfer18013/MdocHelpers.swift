@@ -285,6 +285,7 @@ public class MdocHelpers {
 			deviceRequest!.docRequests.map(\.itemsRequest.docType)
 		}
 		var docId: String?
+		var pendingDocuments = [PendingDocument]()
 		for reqDocIdOrDocType in reqDocIdsOrDocTypes {
 			let discloseAll = allowFullDisclosureForEmptySelection && selectedItems?[reqDocIdOrDocType]?.isEmpty == true
 			var docReq: DocRequest?
@@ -400,7 +401,7 @@ public class MdocHelpers {
 					issuerNameSpaces: nsItemsToAdd.isEmpty ? nil : IssuerNameSpaces(nameSpaces: nsItemsToAdd),
 					issuerAuth: issuerAuthToAdd
 				)
-				var devSignedToAdd: DeviceSigned? = nil
+				var hasDeviceSigned = false
 				if let sessionTranscript, let privateKeyObject {
 					let deviceNameSpacesToAdd = deviceNameSpacesRequested?[reqDocIdOrDocType]
 					if let deviceNameSpacesToAdd {
@@ -429,37 +430,58 @@ public class MdocHelpers {
 						}
 					}
 					let authKeys = CoseKeyExchange(publicKey: eReaderKey, privateKey: privateKeyObject)
-					let mdocAuth = MdocAuthentication(sessionTranscript: sessionTranscript, authKeys: authKeys)
-					let unlockPayload = unlockData[reqDocIdOrDocType]
-					guard let devAuth = try await mdocAuth.getDeviceAuthForTransfer(
+					pendingDocuments.append(PendingDocument(
+						mdocAuth: MdocAuthentication(sessionTranscript: sessionTranscript, authKeys: authKeys),
 						docType: documentToRespond.issuerAuth.mso.docType,
-						dauthMethod: dauthMethod,
-						signatureAlgorithm: signatureAlgorithm,
 						deviceNameSpaces: deviceNameSpacesToAdd,
-						unlockData: unlockPayload,
-						authenticationContext: authenticationContext,
-					) else {
-						logger.error("Cannot create device auth"); return nil
-					}
-					devSignedToAdd = DeviceSigned(deviceAuth: devAuth, deviceNameSpaces: deviceNameSpacesToAdd)
+						unlockData: unlockData[reqDocIdOrDocType],
+						issuerSigned: issuerSignedToAdd,
+						errors: errors,
+						docIdOrDocType: reqDocIdOrDocType,
+						metadata: documentMetadata,
+						validRequestItems: validReqItemsNsDict
+					))
+					hasDeviceSigned = true
 				}
-				guard let devSignedToAdd else { logger.error("Cannot create device signed"); continue }
-				let docToAdd = Document(
-					docType: documentToRespond.issuerAuth.mso.docType,
-					issuerSigned: issuerSignedToAdd,
-					deviceSigned: devSignedToAdd,
-					errors: errors
-				)
-				docFiltered.append(docToAdd)
-				docIdsFiltered.append(reqDocIdOrDocType)
-				resMetadata.append(documentMetadata)
-				validReqItemsDocDict[documentToRespond.issuerAuth.mso.docType] = validReqItemsNsDict
+				guard hasDeviceSigned else { logger.error("Cannot create device signed"); continue }
 			} else {
 				docErrors.append([documentToRespond.issuerAuth.mso.docType: UInt64(0)])
 			}
 			errorReqItemsDocDict[documentToRespond.issuerAuth.mso.docType] =
 				nsErrorsToAdd.mapValues { $0.keys.map(RequestItem.init) }
 		} // end doc for
+		// Make all device authentications at the same time. A secure area can then ask the user
+		// one time for all the signatures.
+		let deviceAuths = try await withThrowingTaskGroup(of: (Int, DeviceAuth?).self) { group in
+			for (index, pending) in pendingDocuments.enumerated() {
+				group.addTask {
+					let deviceAuth = try await pending.mdocAuth.getDeviceAuthForTransfer(
+						docType: pending.docType,
+						dauthMethod: dauthMethod,
+						signatureAlgorithm: signatureAlgorithm,
+						deviceNameSpaces: pending.deviceNameSpaces,
+						unlockData: pending.unlockData,
+						authenticationContext: authenticationContext
+					)
+					return (index, deviceAuth)
+				}
+			}
+			var results = [DeviceAuth?](repeating: nil, count: pendingDocuments.count)
+			for try await (index, deviceAuth) in group { results[index] = deviceAuth }
+			return results
+		}
+		for (pending, deviceAuth) in zip(pendingDocuments, deviceAuths) {
+			guard let deviceAuth else { logger.error("Cannot create device auth"); return nil }
+			docFiltered.append(Document(
+				docType: pending.docType,
+				issuerSigned: pending.issuerSigned,
+				deviceSigned: DeviceSigned(deviceAuth: deviceAuth, deviceNameSpaces: pending.deviceNameSpaces),
+				errors: pending.errors
+			))
+			docIdsFiltered.append(pending.docIdOrDocType)
+			resMetadata.append(pending.metadata)
+			validReqItemsDocDict[pending.docType] = pending.validRequestItems
+		}
 		let documentErrors: [DocumentError]? = docErrors.isEmpty ? nil : docErrors.map(DocumentError.init(docErrors:))
 		let documentsToAdd = docFiltered.isEmpty ? nil : docFiltered
 		var deviceResponseToSend = DeviceResponse(documents: documentsToAdd, documentErrors: documentErrors, status: 0)
@@ -763,4 +785,17 @@ extension Optional where Wrapped: Collection {
     public var isNilOrEmpty: Bool {
         return self?.isEmpty ?? true
     }
+}
+
+/// A document of the response that waits for its device authentication.
+private struct PendingDocument: Sendable {
+	let mdocAuth: MdocAuthentication
+	let docType: String
+	let deviceNameSpaces: DeviceNameSpaces?
+	let unlockData: Data?
+	let issuerSigned: IssuerSigned
+	let errors: Errors?
+	let docIdOrDocType: String
+	let metadata: Data?
+	let validRequestItems: [NameSpace: [RequestItem]]
 }
